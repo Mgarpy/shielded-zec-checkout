@@ -55,6 +55,15 @@ parsed.totalZatoshi; // 25000000n
   plus at least 10 Indonesian micro-merchants onboarded to accept shielded
   ZEC, reported publicly with their consent.
 
+## Known prototype limitations (addressed in M1 hardening)
+
+- Unified Address receivers are not yet decoded: a memo is accepted for any
+  Unified Address, although a UA encoding only a transparent receiver cannot
+  carry a memo. M1 adds receiver parsing per ZIP-316.
+- Network (mainnet/testnet) matching is not enforced yet.
+- `req-asset` is parsed (version byte, amount, asset id bytes) but asset-id
+  decoding per ZIP-227 lands in M1.
+
 ## License
 
 MIT. All work developed in public.
