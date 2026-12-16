@@ -14,19 +14,27 @@ onboarding).
 
 - Single and multi-payment URIs (multi-recipient split payments)
 - Zatoshi-exact amounts via BigInt (≤8 decimals, ≤21M ZEC)
-- Base64url memos (≤512 bytes), rejected for transparent addresses
+- Base64url memos (≤512 bytes), permitted only when the address actually
+  carries a shielded receiver
+- Full ZIP-316 Unified Address decoding (Bech32m + F4Jumble + receiver
+  parsing: Orchard / Sapling / transparent), plus UA encoding for POS use
 - `req-` parameter rejection and `req-asset` (ZIP-227) parsing
+- Typed error codes (`MEMO_NOT_SUPPORTED`, `MEMO_TOO_LONG`,
+  `MEMO_INVALID_UTF8`, `AMOUNT_INVALID`, `REQ_PARAM_UNKNOWN`, …) for
+  wallet/POS integration, and reusable JSON conformance vectors in
+  `vectors/zip321-vectors.json`
 - Address validation: transparent (Base58Check), Sapling (Bech32),
-  Unified (Bech32m); Sprout rejected per ZIP-321
-- Runs in Node and browsers (no npm dependencies; SHA-256 for the
-  Base58Check checksum is implemented in-file)
+  Unified (ZIP-316); Sprout rejected per ZIP-321
+- Runs in Node and browsers (no npm dependencies; SHA-256 and BLAKE2b are
+  implemented in-file)
 
-`test/zip321.test.js` — 33 tests: the ZIP-321 specification's own valid
+`test/zip321.test.js` — 40 tests: the ZIP-321 specification's own valid
 examples (including its memo example and the `req-asset` example decoding to
-10055 minimal units), round-trips, totals, and wallet-rejection cases.
+10055 minimal units), Unified Address round-trips, BLAKE2b known-answer,
+round-trips, totals, and wallet-rejection cases.
 
 ```bash
-node test/zip321.test.js   # 33 passed, 0 failed
+node test/zip321.test.js   # 40 passed, 0 failed
 ```
 
 ## Example
@@ -57,12 +65,11 @@ parsed.totalZatoshi; // 25000000n
 
 ## Known prototype limitations (addressed in M1 hardening)
 
-- Unified Address receivers are not yet decoded: a memo is accepted for any
-  Unified Address, although a UA encoding only a transparent receiver cannot
-  carry a memo. M1 adds receiver parsing per ZIP-316.
 - Network (mainnet/testnet) matching is not enforced yet.
 - `req-asset` is parsed (version byte, amount, asset id bytes) but asset-id
   decoding per ZIP-227 lands in M1.
+- Receiver byte-level validation (e.g. Sapling point checks) is structural
+  in the prototype; full cryptographic validation lands in M1.
 
 ## License
 
