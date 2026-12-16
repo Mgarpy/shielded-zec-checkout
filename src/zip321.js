@@ -2,9 +2,12 @@
 //
 // Implements the ZIP-321 grammar and semantics (https://zips.z.cash/zip-0321):
 // single + multi-payment URIs, zatoshi-exact BigInt amounts, base64url memos
-// (<=512 bytes, shielded only), req- parameter rejection, paramindex rules,
-// and address validation for transparent (Base58Check), Sapling (Bech32) and
-// Unified (Bech32m) addresses. Sprout addresses are rejected per ZIP-321.
+// (<=512 bytes, shielded receivers only), req- parameter rejection, paramindex
+// rules, typed error codes, reusable JSON test vectors, and full address
+// validation: transparent (Base58Check), Sapling (Bech32), and Unified
+// Addresses decoded per ZIP-316 (Bech32m + F4Jumble + receiver parsing, so
+// memo permission follows the actual shielded receivers present). Sprout
+// addresses are rejected per ZIP-321.
 //
 // No npm dependencies. SHA-256 (needed only for the Base58Check checksum) is
 // implemented below so the file also runs unchanged in browsers.
@@ -124,6 +127,221 @@ function bech32Verify(addr, encoding) {
   const expect = encoding === 'bech32m' ? 0x2bc830a3 : 1;
   return bech32Polymod([...bech32HrpExpand(hrp), ...data]) === expect;
 }
+// ---------------------------------------------------------------------------
+// Typed errors (stable codes for wallet/POS integration)
+// ---------------------------------------------------------------------------
+function fail(code, message) {
+  const e = new Error(message);
+  e.code = code;
+  throw e;
+}
+
+// ---------------------------------------------------------------------------
+// BLAKE2b (personalized, variable output) — needed for ZIP-316 F4Jumble
+// ---------------------------------------------------------------------------
+const BLAKE2B_IV = [
+  0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+  0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n,
+];
+const BLAKE2B_SIGMA = [
+  [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],
+  [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3],
+  [11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4],
+  [7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8],
+  [9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13],
+  [2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9],
+  [12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11],
+  [13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10],
+  [6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5],
+  [10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0],
+  [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],
+  [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3],
+];
+const MASK64 = (1n << 64n) - 1n;
+function blake2b(input, outLen, personalization) {
+  const rotr = (x, n) => ((x >> BigInt(n)) | (x << BigInt(64 - n))) & MASK64;
+  const h = [...BLAKE2B_IV];
+  // Parameter block: digest_length, key_length=0, fanout=1, depth=1, personalization
+  const param = new Uint8Array(64);
+  param[0] = outLen; param[2] = 1; param[3] = 1;
+  if (personalization) param.set(personalization.slice(0, 16), 48);
+  for (let i = 0; i < 8; i++) {
+    let v = 0n;
+    for (let j = 7; j >= 0; j--) v = (v << 8n) | BigInt(param[i * 8 + j]);
+    h[i] ^= v;
+  }
+  const G = (v, a, b, c, d, x, y) => {
+    v[a] = (v[a] + v[b] + x) & MASK64; v[d] = rotr(v[d] ^ v[a], 32);
+    v[c] = (v[c] + v[d]) & MASK64; v[b] = rotr(v[b] ^ v[c], 24);
+    v[a] = (v[a] + v[b] + y) & MASK64; v[d] = rotr(v[d] ^ v[a], 16);
+    v[c] = (v[c] + v[d]) & MASK64; v[b] = rotr(v[b] ^ v[c], 63);
+  };
+  const compress = (block, t, last) => {
+    const m = [];
+    for (let i = 0; i < 16; i++) {
+      let v = 0n;
+      for (let j = 7; j >= 0; j--) v = (v << 8n) | BigInt(block[i * 8 + j]);
+      m.push(v);
+    }
+    const v = [...h, ...BLAKE2B_IV];
+    v[12] ^= BigInt(t) & MASK64; v[13] ^= (BigInt(t) >> 64n) & MASK64;
+    if (last) v[14] ^= MASK64;
+    for (let r = 0; r < 12; r++) {
+      const s = BLAKE2B_SIGMA[r];
+      G(v,0,4,8,12,m[s[0]],m[s[1]]); G(v,1,5,9,13,m[s[2]],m[s[3]]);
+      G(v,2,6,10,14,m[s[4]],m[s[5]]); G(v,3,7,11,15,m[s[6]],m[s[7]]);
+      G(v,0,5,10,15,m[s[8]],m[s[9]]); G(v,1,6,11,12,m[s[10]],m[s[11]]);
+      G(v,2,7,8,13,m[s[12]],m[s[13]]); G(v,3,4,9,14,m[s[14]],m[s[15]]);
+    }
+    for (let i = 0; i < 8; i++) h[i] ^= v[i] ^ v[i + 8];
+  };
+  let offset = 0;
+  while (input.length - offset > 128) {
+    compress(input.subarray(offset, offset + 128), offset + 128, false);
+    offset += 128;
+  }
+  const lastBlock = new Uint8Array(128);
+  lastBlock.set(input.subarray(offset));
+  compress(lastBlock, input.length, true);
+  const out = new Uint8Array(outLen);
+  for (let i = 0; i < outLen; i++) out[i] = Number((h[Math.floor(i / 8)] >> BigInt(8 * (i % 8))) & 0xffn);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// ZIP-316 Unified Addresses: Bech32m decode, F4Jumble, receiver parsing
+// ---------------------------------------------------------------------------
+function bech32mDecode(addr) {
+  if (addr.toLowerCase() !== addr && addr.toUpperCase() !== addr) return null;
+  const s = addr.toLowerCase();
+  const pos = s.lastIndexOf('1');
+  if (pos < 1 || pos + 7 > s.length) return null;
+  const hrp = s.slice(0, pos);
+  const data = [];
+  for (const c of s.slice(pos + 1)) {
+    const v = BECH32_CHARSET.indexOf(c);
+    if (v === -1) return null;
+    data.push(v);
+  }
+  if (bech32Polymod([...bech32HrpExpand(hrp), ...data]) !== 0x2bc830a3) return null;
+  // 5-bit -> 8-bit; incomplete final group must be <=4 bits and all zero
+  const bytes = [];
+  let acc = 0, bits = 0;
+  for (const v of data.slice(0, -6)) {
+    acc = (acc << 5) | v; bits += 5;
+    while (bits >= 8) { bits -= 8; bytes.push((acc >> bits) & 0xff); }
+  }
+  if (bits > 4 || (acc & ((1 << bits) - 1)) !== 0) return null;
+  return { hrp, bytes: new Uint8Array(bytes) };
+}
+function bech32mEncode(hrp, bytes) {
+  const data = [];
+  let acc = 0, bits = 0;
+  for (const b of bytes) {
+    acc = (acc << 8) | b; bits += 8;
+    while (bits >= 5) { bits -= 5; data.push((acc >> bits) & 31); }
+  }
+  if (bits > 0) data.push((acc << (5 - bits)) & 31);
+  const pm = bech32Polymod([...bech32HrpExpand(hrp), ...data, 0, 0, 0, 0, 0, 0]) ^ 0x2bc830a3;
+  const checksum = [0, 1, 2, 3, 4, 5].map(i => (pm >> (5 * (5 - i))) & 31);
+  return hrp + '1' + [...data, ...checksum].map(v => BECH32_CHARSET[v]).join('');
+}
+const asciiBytes = (s) => Uint8Array.from(s, c => c.charCodeAt(0));
+function f4jumbleH(i, u, outLen) {
+  const person = new Uint8Array(16);
+  person.set(asciiBytes('UA_F4Jumble_H')); person[13] = i;
+  return blake2b(u, outLen, person);
+}
+function f4jumbleG(i, u, outLen) {
+  const out = [];
+  for (let j = 0; out.length < outLen; j++) {
+    const person = new Uint8Array(16);
+    person.set(asciiBytes('UA_F4Jumble_G')); person[13] = i;
+    person[14] = j & 0xff; person[15] = (j >> 8) & 0xff;
+    out.push(...blake2b(u, 64, person));
+  }
+  return new Uint8Array(out.slice(0, outLen));
+}
+const xorBytes = (a, b) => a.map((v, i) => v ^ b[i]);
+function f4jumble(M) {
+  const lL = Math.min(64, Math.floor(M.length / 2));
+  const lR = M.length - lL;
+  const a = M.subarray(0, lL), b = M.subarray(lL);
+  const x = xorBytes(b, f4jumbleG(0, a, lR));
+  const y = xorBytes(a, f4jumbleH(0, x, lL));
+  const d = xorBytes(x, f4jumbleG(1, y, lR));
+  const c = xorBytes(y, f4jumbleH(1, d, lL));
+  return new Uint8Array([...c, ...d]);
+}
+function f4jumbleInverse(M) {
+  const lL = Math.min(64, Math.floor(M.length / 2));
+  const lR = M.length - lL;
+  const c = M.subarray(0, lL), d = M.subarray(lL);
+  const y = xorBytes(c, f4jumbleH(1, d, lL));
+  const x = xorBytes(d, f4jumbleG(1, y, lR));
+  const a = xorBytes(y, f4jumbleH(0, x, lL));
+  const b = xorBytes(x, f4jumbleG(0, a, lR));
+  return new Uint8Array([...a, ...b]);
+}
+function readCompactSize(bytes, offset) {
+  if (offset >= bytes.length) return null;
+  const first = bytes[offset];
+  if (first < 0xfd) return { value: first, next: offset + 1 };
+  if (first === 0xfd && offset + 2 < bytes.length) return { value: bytes[offset + 1] | (bytes[offset + 2] << 8), next: offset + 3 };
+  if (first === 0xfe && offset + 4 < bytes.length) {
+    let v = 0; for (let i = 0; i < 4; i++) v |= bytes[offset + 1 + i] << (8 * i);
+    return { value: v >>> 0, next: offset + 5 };
+  }
+  return null; // 0xff (u64) not needed: values must be <= 0x2000000
+}
+const RECEIVER_KINDS = { 0x00: 'transparent-p2pkh', 0x01: 'transparent-p2sh', 0x02: 'sapling', 0x03: 'orchard' };
+const RECEIVER_LENGTHS = { 0x00: 20, 0x01: 20, 0x02: 43, 0x03: 43 };
+function decodeUnifiedAddress(addr) {
+  const decoded = bech32mDecode(addr);
+  if (!decoded) fail('ADDRESS_INVALID', `invalid Unified Address encoding: ${addr}`);
+  const { hrp, bytes } = decoded;
+  if (hrp !== 'u' && hrp !== 'utest') fail('ADDRESS_INVALID', `unexpected Unified Address HRP: ${hrp}`);
+  if (bytes.length < 38) fail('ADDRESS_INVALID', 'Unified Address too short');
+  const raw = f4jumbleInverse(bytes);
+  const padding = new Uint8Array(16);
+  padding.set(asciiBytes(hrp));
+  if (!raw.slice(-16).every((b, i) => b === padding[i])) fail('ADDRESS_INVALID', 'Unified Address padding mismatch');
+  const items = raw.slice(0, -16);
+  const receivers = [];
+  let offset = 0, lastTypecode = -1;
+  while (offset < items.length) {
+    const tc = readCompactSize(items, offset);
+    if (!tc || tc.value > 0x2000000) fail('ADDRESS_INVALID', 'invalid receiver typecode');
+    const len = readCompactSize(items, tc.next);
+    if (!len || len.value > 0x2000000 || len.next + len.value > items.length) fail('ADDRESS_INVALID', 'invalid receiver length');
+    if (tc.value <= lastTypecode) fail('ADDRESS_INVALID', 'receivers not in ascending typecode order or duplicated');
+    lastTypecode = tc.value;
+    const receiverBytes = items.slice(len.next, len.next + len.value);
+    const expectedLen = RECEIVER_LENGTHS[tc.value];
+    if (expectedLen !== undefined && len.value !== expectedLen) fail('ADDRESS_INVALID', `receiver 0x${tc.value.toString(16)} must be ${expectedLen} bytes`);
+    receivers.push({ typecode: tc.value, kind: RECEIVER_KINDS[tc.value] ?? 'unknown', bytes: receiverBytes });
+    offset = len.next + len.value;
+  }
+  if (receivers.length === 0) fail('ADDRESS_INVALID', 'Unified Address has no receivers');
+  const typecodes = receivers.map(r => r.typecode);
+  if (typecodes.includes(0x00) && typecodes.includes(0x01)) fail('ADDRESS_INVALID', 'Unified Address contains both P2PKH and P2SH receivers');
+  const hasShieldedReceiver = typecodes.some(t => t === 0x02 || t === 0x03);
+  if (!hasShieldedReceiver) fail('ADDRESS_INVALID', 'Revision 0 Unified Address must contain a shielded receiver');
+  return { network: hrp === 'u' ? 'mainnet' : 'testnet', receivers, hasShieldedReceiver };
+}
+function encodeUnifiedAddress(receivers, network = 'mainnet') {
+  const hrp = network === 'mainnet' ? 'u' : 'utest';
+  const sorted = [...receivers].sort((x, y) => x.typecode - y.typecode);
+  const items = [];
+  for (const r of sorted) {
+    if (r.typecode >= 0xfd || r.bytes.length >= 0xfd) fail('ADDRESS_INVALID', 'receiver too large for prototype encoder');
+    items.push(r.typecode, r.bytes.length, ...r.bytes);
+  }
+  const padding = new Uint8Array(16);
+  padding.set(asciiBytes(hrp));
+  return bech32mEncode(hrp, f4jumble(new Uint8Array([...items, ...padding])));
+}
+
 function classifyAddress(addr) {
   if (typeof addr !== 'string' || !/^[A-Za-z0-9]+$/.test(addr)) return null;
   const lower = addr.toLowerCase();
@@ -132,10 +350,17 @@ function classifyAddress(addr) {
     return bech32Verify(addr, 'bech32') ? 'sapling' : null;
   }
   if (lower.startsWith('u1') || lower.startsWith('utest1')) {
-    return bech32Verify(addr, 'bech32m') ? 'unified' : null;
+    try { decodeUnifiedAddress(addr); return 'unified'; } catch { return null; }
   }
   if (isValidTransparentAddress(addr)) return 'transparent';
   return null;
+}
+function memoPermitted(addr, kind) {
+  if (kind === 'sapling') return true;
+  if (kind === 'unified') {
+    try { return decodeUnifiedAddress(addr).hasShieldedReceiver; } catch { return false; }
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -145,10 +370,10 @@ const ZATOSHI_PER_ZEC = 100000000n;
 const MAX_ZEC = 21000000n;
 function parseAmount(str) {
   // Grammar: 1*DIGIT [ "." 1*8DIGIT ]; leading/trailing zeros ignored.
-  if (!/^\d+(\.\d{1,8})?$/.test(str)) throw new Error(`invalid amount: ${str}`);
+  if (!/^\d+(\.\d{1,8})?$/.test(str)) fail('AMOUNT_INVALID', `invalid amount: ${str}`);
   const [whole, frac = ''] = str.split('.');
   const zatoshi = BigInt(whole) * ZATOSHI_PER_ZEC + BigInt((frac + '00000000').slice(0, 8) || '0');
-  if (zatoshi > MAX_ZEC * ZATOSHI_PER_ZEC) throw new Error(`amount exceeds 21M ZEC: ${str}`);
+  if (zatoshi > MAX_ZEC * ZATOSHI_PER_ZEC) fail('AMOUNT_TOO_LARGE', `amount exceeds 21M ZEC: ${str}`);
   return zatoshi;
 }
 function formatAmount(zatoshi) {
@@ -162,32 +387,33 @@ function formatAmount(zatoshi) {
 // ---------------------------------------------------------------------------
 function encodeMemo(text) {
   const bytes = new TextEncoder().encode(text);
-  if (bytes.length > 512) throw new Error('memo exceeds 512 bytes');
+  if (bytes.length > 512) fail('MEMO_TOO_LONG', 'memo exceeds 512 bytes');
   let bin = '';
   bytes.forEach(b => { bin += String.fromCharCode(b); });
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 function decodeMemo(b64url) {
-  if (/[+/=]/.test(b64url)) throw new Error('memo must be base64url without padding');
-  if (!/^[A-Za-z0-9_-]*$/.test(b64url)) throw new Error('memo is not valid base64url');
+  if (/[+/=]/.test(b64url)) fail('MEMO_INVALID_BASE64URL', 'memo must be base64url without padding');
+  if (!/^[A-Za-z0-9_-]*$/.test(b64url)) fail('MEMO_INVALID_BASE64URL', 'memo is not valid base64url');
   const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64url.length % 4)) % 4);
   let bin;
-  try { bin = atob(b64); } catch { throw new Error('memo is not valid base64url'); }
+  try { bin = atob(b64); } catch { fail('MEMO_INVALID_BASE64URL', 'memo is not valid base64url'); }
   const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
-  if (bytes.length > 512) throw new Error('memo exceeds 512 bytes');
-  return new TextDecoder().decode(bytes);
+  if (bytes.length > 512) fail('MEMO_TOO_LONG', 'memo exceeds 512 bytes');
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch { fail('MEMO_INVALID_UTF8', 'memo is not valid UTF-8'); }
 }
 
 // ---------------------------------------------------------------------------
 // req-asset (ZIP-227 custom assets, version 0x00)
 // ---------------------------------------------------------------------------
 function parseReqAsset(b64url) {
-  if (/[+/=]/.test(b64url) || !/^[A-Za-z0-9_-]*$/.test(b64url)) throw new Error('req-asset is not valid base64url');
+  if (/[+/=]/.test(b64url) || !/^[A-Za-z0-9_-]*$/.test(b64url)) fail('REQ_ASSET_INVALID', 'req-asset is not valid base64url');
   const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64url.length % 4)) % 4);
   let bin;
-  try { bin = atob(b64); } catch { throw new Error('req-asset is not valid base64url'); }
+  try { bin = atob(b64); } catch { fail('REQ_ASSET_INVALID', 'req-asset is not valid base64url'); }
   const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
-  if (bytes.length < 9 || bytes[0] !== 0x00) throw new Error('unsupported req-asset version');
+  if (bytes.length < 9 || bytes[0] !== 0x00) fail('REQ_ASSET_INVALID', 'unsupported req-asset version');
   let amount = 0n;
   for (let i = 8; i >= 1; i--) amount = (amount << 8n) | BigInt(bytes[i]);
   return { amount, assetIdBytes: bytes.slice(9) };
@@ -198,13 +424,13 @@ function parseReqAsset(b64url) {
 // ---------------------------------------------------------------------------
 const KNOWN_PARAMS = new Set(['address', 'amount', 'memo', 'label', 'message', 'req-asset']);
 function parsePaymentURI(uri) {
-  if (typeof uri !== 'string' || !uri.startsWith('zcash:')) throw new Error('URI must start with zcash:');
+  if (typeof uri !== 'string' || !uri.startsWith('zcash:')) fail('URI_INVALID', 'URI must start with zcash:');
   const rest = uri.slice('zcash:'.length);
   const qPos = rest.indexOf('?');
   const hierAddr = qPos === -1 ? rest : rest.slice(0, qPos);
   const query = qPos === -1 ? '' : rest.slice(qPos + 1);
-  if (hierAddr && !/^[A-Za-z0-9]+$/.test(hierAddr)) throw new Error('invalid address in URI path');
-  if (!hierAddr && !query) throw new Error('empty payment request');
+  if (hierAddr && !/^[A-Za-z0-9]+$/.test(hierAddr)) fail('ADDRESS_INVALID', 'invalid address in URI path');
+  if (!hierAddr && !query) fail('URI_INVALID', 'empty payment request');
 
   const payments = new Map(); // index ('' or number string) -> payment object
   const seen = new Set();
@@ -216,28 +442,28 @@ function parsePaymentURI(uri) {
 
   if (query) {
     for (const pair of query.split('&')) {
-      if (!pair) throw new Error('empty parameter');
+      if (!pair) fail('URI_INVALID', 'empty parameter');
       const eq = pair.indexOf('=');
       const rawName = eq === -1 ? pair : pair.slice(0, eq);
       const value = eq === -1 ? '' : pair.slice(eq + 1);
       const m = rawName.match(/^([A-Za-z][A-Za-z0-9+-]*?)(\.\d+)?$/);
-      if (!m) throw new Error(`invalid parameter name: ${rawName}`);
+      if (!m) fail('URI_INVALID', `invalid parameter name: ${rawName}`);
       const name = m[1];
       let idx = '';
       if (m[2]) {
         const digits = m[2].slice(1);
-        if (!/^[1-9]\d{0,3}$/.test(digits)) throw new Error(`invalid paramindex: ${rawName}`);
+        if (!/^[1-9]\d{0,3}$/.test(digits)) fail('URI_INVALID', `invalid paramindex: ${rawName}`);
         idx = digits;
       }
       const key = `${name}.${idx}`;
-      if (seen.has(key)) throw new Error(`duplicate parameter: ${rawName}`);
+      if (seen.has(key)) fail('PARAM_DUPLICATE', `duplicate parameter: ${rawName}`);
       seen.add(key);
-      if (name.startsWith('req-') && name !== 'req-asset') throw new Error(`unknown required parameter: ${name}`);
+      if (name.startsWith('req-') && name !== 'req-asset') fail('REQ_PARAM_UNKNOWN', `unknown required parameter: ${name}`);
       const p = getPayment(idx);
       switch (name) {
         case 'address':
-          if (!/^[A-Za-z0-9]+$/.test(value)) throw new Error('invalid address parameter');
-          if (p.address) throw new Error('duplicate address for payment');
+          if (!/^[A-Za-z0-9]+$/.test(value)) fail('ADDRESS_INVALID', 'invalid address parameter');
+          if (p.address) fail('PARAM_DUPLICATE', 'duplicate address for payment');
           p.address = value;
           break;
         case 'amount': p.amountZatoshi = parseAmount(value); break;
@@ -252,20 +478,21 @@ function parsePaymentURI(uri) {
 
   const list = [...payments.values()].sort((a, b) => (a.index === '' ? -1 : b.index === '' ? 1 : Number(a.index) - Number(b.index)));
   for (const p of list) {
-    if (!p.address) throw new Error(`payment ${p.index || '(first)'} has parameters but no address`);
+    if (!p.address) fail('ADDRESS_MISSING', `payment ${p.index || '(first)'} has parameters but no address`);
     const kind = classifyAddress(p.address);
-    if (!kind) throw new Error(`invalid Zcash address: ${p.address}`);
-    if (kind === 'sprout') throw new Error('Sprout addresses must not be used in payment requests');
+    if (!kind) fail('ADDRESS_INVALID', `invalid Zcash address: ${p.address}`);
+    if (kind === 'sprout') fail('ADDRESS_INVALID', 'Sprout addresses must not be used in payment requests');
     p.addressKind = kind;
-    if (p.amountZatoshi !== undefined && p.asset) throw new Error('amount and req-asset conflict at same payment');
-    if (p.memo !== undefined && kind === 'transparent') throw new Error('memo is not permitted for a transparent address');
-    if (p.asset && kind !== 'unified') throw new Error('custom asset payments require a Unified Address');
+    if (kind === 'unified') p.receivers = decodeUnifiedAddress(p.address).receivers.map(r => ({ typecode: r.typecode, kind: r.kind }));
+    if (p.amountZatoshi !== undefined && p.asset) fail('PARAM_CONFLICT', 'amount and req-asset conflict at same payment');
+    if (p.memo !== undefined && !memoPermitted(p.address, kind)) fail('MEMO_NOT_SUPPORTED', 'memo is not permitted for this address (no shielded receiver)');
+    if (p.asset && kind !== 'unified') fail('REQ_ASSET_INVALID', 'custom asset payments require a Unified Address');
   }
   const totalZatoshi = list.reduce((sum, p) => sum + (p.amountZatoshi ?? 0n), 0n);
   return { payments: list, totalZatoshi };
 }
 function decodeQchar(value) {
-  try { return decodeURIComponent(value); } catch { throw new Error('invalid percent-encoding'); }
+  try { return decodeURIComponent(value); } catch { fail('URI_INVALID', 'invalid percent-encoding'); }
 }
 function encodeQchar(text) {
   return encodeURIComponent(text);
@@ -275,17 +502,17 @@ function encodeQchar(text) {
 // URI building
 // ---------------------------------------------------------------------------
 function buildPaymentURI(payments) {
-  if (!Array.isArray(payments) || payments.length === 0) throw new Error('at least one payment is required');
+  if (!Array.isArray(payments) || payments.length === 0) fail('URI_INVALID', 'at least one payment is required');
   const parts = [];
   payments.forEach((p, i) => {
     const kind = classifyAddress(p.address);
-    if (!kind) throw new Error(`invalid Zcash address: ${p.address}`);
-    if (kind === 'sprout') throw new Error('Sprout addresses must not be used in payment requests');
+    if (!kind) fail('ADDRESS_INVALID', `invalid Zcash address: ${p.address}`);
+    if (kind === 'sprout') fail('ADDRESS_INVALID', 'Sprout addresses must not be used in payment requests');
     const idx = i === 0 ? '' : `.${i}`;
     const amountZatoshi = p.amountZatoshi !== undefined ? BigInt(p.amountZatoshi)
       : p.amount !== undefined ? parseAmount(String(p.amount)) : undefined;
-    if (amountZatoshi !== undefined && p.asset) throw new Error('amount and req-asset conflict at same payment');
-    if (p.memo !== undefined && kind === 'transparent') throw new Error('memo is not permitted for a transparent address');
+    if (amountZatoshi !== undefined && p.asset) fail('PARAM_CONFLICT', 'amount and req-asset conflict at same payment');
+    if (p.memo !== undefined && !memoPermitted(p.address, kind)) fail('MEMO_NOT_SUPPORTED', 'memo is not permitted for this address (no shielded receiver)');
     if (payments.length > 1 || i > 0) parts.push(`address${idx}=${p.address}`);
     if (amountZatoshi !== undefined) parts.push(`amount${idx}=${formatAmount(amountZatoshi)}`);
     if (p.memo !== undefined) parts.push(`memo${idx}=${encodeMemo(p.memo)}`);
@@ -296,4 +523,24 @@ function buildPaymentURI(payments) {
   return parts.length ? `${base}?${parts.join('&')}` : base;
 }
 
-module.exports = { parsePaymentURI, buildPaymentURI, parseAmount, formatAmount, encodeMemo, decodeMemo, classifyAddress };
+// ---------------------------------------------------------------------------
+// Reusable JSON test vectors (cross-implementation conformance)
+// ---------------------------------------------------------------------------
+function testVectors() {
+  const SAPLING = 'ztestsapling10yy2ex5dcqkclhc7z7yrnjq2z6feyjad56ptwlfgmy77dmaqqrl9gyhprdx59qgmsnyfska2kez';
+  const TRANSPARENT = 'tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU';
+  return [
+    { name: 'spec example 1: shielded payment with memo + message', uri: `zcash:${SAPLING}?amount=1&memo=VGhpcyBpcyBhIHNpbXBsZSBtZW1vLg&message=Thank%20you%20for%20your%20purchase`, valid: true, totalZatoshi: '100000000' },
+    { name: 'spec example 2: transparent + shielded multi-payment', uri: `zcash:?address=${TRANSPARENT}&amount=123.456&address.1=${SAPLING}&amount.1=0.789&memo.1=VGhpcyBpcyBhIHVuaWNvZGUgbWVtbyDinKjwn6aE8J-PhvCfjok`, valid: true, totalZatoshi: '12424500000' },
+    { name: 'memo on transparent address', uri: `zcash:${TRANSPARENT}?amount=1&memo=VGhpcyBpcyBhIHNpbXBsZSBtZW1vLg`, valid: false, errorCode: 'MEMO_NOT_SUPPORTED' },
+    { name: 'unknown req- parameter', uri: `zcash:${SAPLING}?amount=1&req-foo=bar`, valid: false, errorCode: 'REQ_PARAM_UNKNOWN' },
+    { name: 'duplicate parameter', uri: `zcash:${SAPLING}?amount=1&amount=2`, valid: false, errorCode: 'PARAM_DUPLICATE' },
+    { name: 'amount with 9 decimal places', uri: `zcash:${SAPLING}?amount=0.123456789`, valid: false, errorCode: 'AMOUNT_INVALID' },
+    { name: 'amount above 21M ZEC', uri: `zcash:${SAPLING}?amount=21000000.00000001`, valid: false, errorCode: 'AMOUNT_TOO_LARGE' },
+    { name: 'memo with standard base64 padding', uri: `zcash:${SAPLING}?memo=VGhpcyBpcyBhIHNpbXBsZSBtZW1vLg==`, valid: false, errorCode: 'MEMO_INVALID_BASE64URL' },
+    { name: 'parameters without address', uri: `zcash:?amount.1=1&address=${SAPLING}`, valid: false, errorCode: 'ADDRESS_MISSING' },
+    { name: 'paramindex with leading zero', uri: `zcash:?address=${SAPLING}&amount.01=1`, valid: false, errorCode: 'URI_INVALID' },
+  ];
+}
+
+module.exports = { parsePaymentURI, buildPaymentURI, parseAmount, formatAmount, encodeMemo, decodeMemo, classifyAddress, decodeUnifiedAddress, encodeUnifiedAddress, memoPermitted, testVectors, blake2b };
