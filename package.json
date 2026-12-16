@@ -1,0 +1,1 @@
+{"author":"Mgarpy","description":"Dependency-free ZIP-321 payment request builder/parser for shielded ZEC payments","license":"MIT","main":"src/zip321.js","name":"shielded-zec-checkout","scripts":{"test":"node test/zip321.test.js"},"version":"0.1.0"}
