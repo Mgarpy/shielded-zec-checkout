@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shielded ZEC Checkout — Merchant POS Demo</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; max-width: 880px; margin-inline: auto; line-height: 1.45; }
+  h1 { font-size: 1.5rem; margin-bottom: 4px; }
+  .sub { opacity: .75; margin-top: 0; }
+  .grid { display: grid; grid-template-columns: 1fr 320px; gap: 24px; }
+  @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+  label { display: block; font-weight: 600; margin-top: 14px; }
+  input, textarea { width: 100%; padding: 9px; font-size: 1rem; box-sizing: border-box; border: 1px solid #8886; border-radius: 8px; background: transparent; color: inherit; }
+  button { margin-top: 16px; padding: 10px 18px; font-size: 1rem; border-radius: 8px; border: 0; background: #f4b728; color: #111; font-weight: 700; cursor: pointer; }
+  button.secondary { background: transparent; border: 1px solid #8888; color: inherit; }
+  #qr { background: #fff; padding: 16px; border-radius: 12px; text-align: center; }
+  #qr svg { width: 100%; height: auto; }
+  code.uri { display: block; word-break: break-all; background: #8882; padding: 10px; border-radius: 8px; font-size: .8rem; margin-top: 12px; }
+  .err { color: #c0392b; font-weight: 600; margin-top: 12px; }
+  .ok { color: #1e8449; font-weight: 600; margin-top: 12px; }
+  .meta { font-size: .9rem; opacity: .85; margin-top: 10px; }
+  footer { margin-top: 36px; font-size: .85rem; opacity: .7; }
+  @media print { body * { visibility: hidden; } #printArea, #printArea * { visibility: visible; } #printArea { position: absolute; top: 0; left: 0; } }
+</style>
+</head>
+<body>
+<h1>Shielded ZEC Checkout — Merchant POS Demo</h1>
+<p class="sub">Enter an amount and invoice memo, show the QR code, get paid in shielded ZEC. No backend, no custody, no keys — the POS only builds a ZIP-321 payment request; the customer's wallet signs. Works offline after first load.</p>
+
+<div class="grid">
+  <div>
+    <label for="address">Merchant shielded address (Unified or Sapling)</label>
+    <input id="address" value="ztestsapling10yy2ex5dcqkclhc7z7yrnjq2z6feyjad56ptwlfgmy77dmaqqrl9gyhprdx59qgmsnyfska2kez">
+    <div class="meta" id="addrInfo"></div>
+
+    <label for="amount">Amount (ZEC)</label>
+    <input id="amount" value="0.05" inputmode="decimal">
+
+    <label for="memo">Invoice memo (shown to the merchant in their wallet)</label>
+    <input id="memo" value="Invoice #001 — Kopi tubruk">
+
+    <label for="label">Shop label (optional)</label>
+    <input id="label" value="Warung Kopi Garpy">
+
+    <label><input type="checkbox" id="split" style="width:auto"> Split payment: add a second recipient</label>
+    <div id="splitBox" style="display:none">
+      <label for="address2">Second recipient address</label>
+      <input id="address2" value="tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU">
+      <label for="amount2">Second amount (ZEC)</label>
+      <input id="amount2" value="0.01" inputmode="decimal">
+    </div>
+
+    <button id="gen">Generate payment QR</button>
+    <button id="print" class="secondary">Print QR for counter</button>
+    <div id="status"></div>
+    <code class="uri" id="uriOut"></code>
+  </div>
+
+  <div id="printArea">
+    <div id="qr"></div>
+    <p class="meta" id="qrCaption" style="text-align:center"></p>
+  </div>
+</div>
+
+<footer>
+  Prototype for Zcash Community Grants application
+  <a href="https://github.com/ZcashCommunityGrants/zcashcommunitygrants/issues/638">#638</a> —
+  source: <a href="https://github.com/Mgarpy/shielded-zec-checkout">github.com/Mgarpy/shielded-zec-checkout</a> (MIT).
+  ZIP-321 builder/parser and ZIP-316 Unified Address decoding are dependency-free; QR rendering uses
+  <a href="https://github.com/kazuhikoarase/qrcode-generator">qrcode-generator</a> (MIT, © Kazuhiko Arase).
+  Testnet addresses are prefilled for safe trials — replace with your own shielded address to accept real payments.
+</footer>
+
+<script>var module = { exports: {} };</script>
+<script src="zip321.js"></script>
+<script src="qrcode.js"></script>
+<script>
+  const Z = module.exports;
+  const $ = (id) => document.getElementById(id);
+
+  function renderQR(text) {
+    let qr = null;
+    for (let type = 0; type <= 40 && !qr; type++) {
+      try { const q = qrcode(type, 'M'); q.addData(text); q.make(); qr = q; } catch (e) { /* try larger */ }
+    }
+    if (!qr) throw new Error('QR content too large');
+    $('qr').innerHTML = qr.createSvgTag({ cellSize: 6, margin: 12, scalable: true });
+  }
+
+  function describeAddress() {
+    const addr = $('address').value.trim();
+    const kind = Z.classifyAddress(addr);
+    if (!kind) { $('addrInfo').textContent = '⚠ Address not recognized yet.'; return; }
+    if (kind === 'unified') {
+      const d = Z.decodeUnifiedAddress(addr);
+      $('addrInfo').textContent = 'Unified Address (' + d.network + ') — receivers: ' + d.receivers.map(r => r.kind).join(', ') + '. Memo ' + (d.hasShieldedReceiver ? 'supported.' : 'not supported.');
+    } else {
+      $('addrInfo').textContent = 'Address type: ' + kind + '. Memo ' + (Z.memoPermitted(addr, kind) ? 'supported.' : 'not supported for this address type.');
+    }
+  }
+
+  function generate() {
+    $('status').textContent = ''; $('status').className = '';
+    try {
+      const payments = [{
+        address: $('address').value.trim(),
+        amount: $('amount').value.trim(),
+        memo: $('memo').value || undefined,
+        label: $('label').value || undefined,
+      }];
+      if ($('split').checked) {
+        payments.push({ address: $('address2').value.trim(), amount: $('amount2').value.trim() });
+      }
+      const uri = Z.buildPaymentURI(payments);
+      const parsed = Z.parsePaymentURI(uri); // round-trip validation
+      renderQR(uri);
+      $('uriOut').textContent = uri;
+      $('qrCaption').textContent = 'Scan with a Zcash wallet — total ' + Z.formatAmount(parsed.totalZatoshi) + ' ZEC';
+      $('status').textContent = '✓ Valid ZIP-321 payment request. Ask any Zcash wallet to scan it.';
+      $('status').className = 'ok';
+    } catch (e) {
+      $('status').textContent = '✗ ' + (e.code ? '[' + e.code + '] ' : '') + e.message;
+      $('status').className = 'err';
+      $('uriOut').textContent = '';
+    }
+    describeAddress();
+  }
+
+  $('gen').addEventListener('click', generate);
+  $('print').addEventListener('click', () => window.print());
+  $('split').addEventListener('change', (e) => { $('splitBox').style.display = e.target.checked ? 'block' : 'none'; generate(); });
+  ['address', 'amount', 'memo', 'label', 'address2', 'amount2'].forEach(id => $(id).addEventListener('input', generate));
+  generate();
+</script>
+</body>
+</html>
