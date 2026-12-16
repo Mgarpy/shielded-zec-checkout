@@ -70,8 +70,8 @@ function base58Decode(str) {
   if (!str || /[^1-9A-HJ-NP-Za-km-z]/.test(str)) return null;
   let n = 0n;
   for (const ch of str) n = n * 58n + BigInt(B58.indexOf(ch));
-  let hex = n.toString(16); if (hex.length % 2) hex = '0' + hex;
-  const body = n === 0n ? [] : [...Buffer.from(hex, 'hex')];
+  const body = [];
+  while (n > 0n) { body.unshift(Number(n & 0xffn)); n >>= 8n; }
   let zeros = 0; while (zeros < str.length && str[zeros] === '1') zeros++;
   return new Uint8Array([...Array(zeros).fill(0), ...body]);
 }
@@ -268,7 +268,7 @@ function decodeQchar(value) {
   try { return decodeURIComponent(value); } catch { throw new Error('invalid percent-encoding'); }
 }
 function encodeQchar(text) {
-  return encodeURIComponent(text).replace(/%20/g, '%20');
+  return encodeURIComponent(text);
 }
 
 // ---------------------------------------------------------------------------
