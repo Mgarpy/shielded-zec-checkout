@@ -2,7 +2,7 @@
 // Run: node test/zip321.test.js
 'use strict';
 const assert = require('node:assert');
-const { parsePaymentURI, buildPaymentURI, parseAmount, formatAmount, encodeMemo, decodeMemo } = require('../src/zip321.js');
+const { parsePaymentURI, buildPaymentURI, parseAmount, formatAmount, encodeMemo, decodeMemo, decodeUnifiedAddress, encodeUnifiedAddress, testVectors, blake2b } = require('../src/zip321.js');
 
 let passed = 0, failed = 0;
 function test(name, fn) {
@@ -16,27 +16,14 @@ function rejects(name, uri, pattern) {
 const SAPLING = 'ztestsapling10yy2ex5dcqkclhc7z7yrnjq2z6feyjad56ptwlfgmy77dmaqqrl9gyhprdx59qgmsnyfska2kez';
 const TRANSPARENT = 'tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU';
 
-// Minimal bech32m encoder, used only to build a valid Unified Address test vector.
-function makeUA() {
-  const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
-  const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
-  const polymod = (values) => {
-    let chk = 1;
-    for (const v of values) {
-      const top = chk >> 25;
-      chk = ((chk & 0x1ffffff) << 5) ^ v;
-      for (let i = 0; i < 5; i++) if ((top >> i) & 1) chk ^= GEN[i];
-    }
-    return chk;
-  };
-  const hrp = 'utest';
-  const expand = [...hrp].map(c => c.charCodeAt(0) >> 5).concat([0], [...hrp].map(c => c.charCodeAt(0) & 31));
-  const data = Array(60).fill(0);
-  const pm = polymod([...expand, ...data, 0, 0, 0, 0, 0, 0]) ^ 0x2bc830a3;
-  const checksum = [0, 1, 2, 3, 4, 5].map(i => (pm >> (5 * (5 - i))) & 31);
-  return hrp + '1' + [...data, ...checksum].map(v => CHARSET[v]).join('');
-}
-const UA = makeUA();
+// Unified Addresses built with the library encoder (ZIP-316)
+const ORCHARD_BYTES = new Uint8Array(43).fill(7);
+const SAPLING_BYTES = new Uint8Array(43).fill(9);
+const TRANSPARENT_BYTES = new Uint8Array(20).fill(3);
+const UA = encodeUnifiedAddress([
+  { typecode: 0x03, bytes: ORCHARD_BYTES },
+  { typecode: 0x00, bytes: TRANSPARENT_BYTES },
+], 'testnet');
 
 // --- ZIP-321 specification: valid examples ---
 test('spec example 1: single shielded payment with memo + message', () => {
@@ -134,6 +121,62 @@ test('builder rejects memo for transparent address', () => {
 });
 test('builder rejects memo over 512 bytes', () => {
   assert.throws(() => buildPaymentURI([{ address: SAPLING, memo: 'x'.repeat(513) }]), /512/);
+});
+
+// --- ZIP-316 Unified Addresses ---
+test('BLAKE2b-512 known-answer (empty input)', () => {
+  const hex = [...blake2b(new Uint8Array(0), 64)].map(b => b.toString(16).padStart(2, '0')).join('');
+  assert.strictEqual(hex, '786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce');
+});
+
+test('Unified Address encode/decode round-trip with receiver parsing', () => {
+  const ua = encodeUnifiedAddress([
+    { typecode: 0x03, bytes: ORCHARD_BYTES },
+    { typecode: 0x02, bytes: SAPLING_BYTES },
+    { typecode: 0x00, bytes: TRANSPARENT_BYTES },
+  ], 'testnet');
+  const decoded = decodeUnifiedAddress(ua);
+  assert.strictEqual(decoded.network, 'testnet');
+  assert.deepStrictEqual(decoded.receivers.map(r => r.kind), ['transparent-p2pkh', 'sapling', 'orchard']);
+  assert.strictEqual(decoded.hasShieldedReceiver, true);
+  assert.deepStrictEqual([...decoded.receivers[2].bytes], [...ORCHARD_BYTES]);
+});
+
+test('transparent-only Revision 0 UA rejected (shielded receiver required)', () => {
+  const ua = encodeUnifiedAddress([{ typecode: 0x00, bytes: TRANSPARENT_BYTES }], 'testnet');
+  assert.throws(() => decodeUnifiedAddress(ua), (e) => e.code === 'ADDRESS_INVALID');
+});
+
+test('memo permitted for UA with shielded receiver; receivers exposed in parse', () => {
+  const r = parsePaymentURI(`zcash:${UA}?amount=1&memo=VGhpcyBpcyBhIHNpbXBsZSBtZW1vLg`);
+  assert.strictEqual(r.payments[0].addressKind, 'unified');
+  assert.strictEqual(r.payments[0].memo, 'This is a simple memo.');
+  assert.deepStrictEqual(r.payments[0].receivers.map(x => x.kind), ['transparent-p2pkh', 'orchard']);
+});
+
+test('corrupted Unified Address rejected', () => {
+  const bad = UA.slice(0, -1) + (UA.endsWith('q') ? 'p' : 'q');
+  assert.throws(() => decodeUnifiedAddress(bad), (e) => e.code === 'ADDRESS_INVALID');
+});
+
+// --- Typed error codes + reusable vectors ---
+test('typed error codes', () => {
+  const codeOf = (uri) => { try { parsePaymentURI(uri); return null; } catch (e) { return e.code; } };
+  assert.strictEqual(codeOf(`zcash:${TRANSPARENT}?memo=VGhpcyBpcyBhIHNpbXBsZSBtZW1vLg`), 'MEMO_NOT_SUPPORTED');
+  assert.strictEqual(codeOf(`zcash:${SAPLING}?req-foo=1`), 'REQ_PARAM_UNKNOWN');
+  assert.strictEqual(codeOf(`zcash:${SAPLING}?amount=0.123456789`), 'AMOUNT_INVALID');
+  assert.strictEqual(codeOf(`zcash:${SAPLING}?memo=__8`), 'MEMO_INVALID_UTF8');
+});
+
+test('exported JSON test vectors are self-consistent', () => {
+  for (const v of testVectors()) {
+    if (v.valid) {
+      const r = parsePaymentURI(v.uri);
+      assert.strictEqual(r.totalZatoshi.toString(), v.totalZatoshi, v.name);
+    } else {
+      assert.throws(() => parsePaymentURI(v.uri), (e) => e.code === v.errorCode, v.name);
+    }
+  }
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
